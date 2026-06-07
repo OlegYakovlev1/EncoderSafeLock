@@ -17,8 +17,7 @@ The system limits the number of attempts, supports reset via the encoder push bu
 - Error melody on incorrect PIN
 - Alarm melody after all attempts are exhausted
 - Servo lock control
-- Interrupt-driven encoder handling
-- Queue-based communication between ISR and application logic
+- Hardware quadrature decoding via the PCNT peripheral
 - Console logging with backspace (`\b`) formatting
 
 ## Hardware
@@ -101,47 +100,46 @@ When entered correctly:
 
 ## Software Architecture
 
-### Interrupt Service Routine (ISR)
+### Encoder Decoding (PCNT)
 
-The encoder ISR is intentionally minimal:
-
-- Reads current encoder state
-- Pushes state into a FreeRTOS queue
-- Returns immediately
+The rotary encoder is decoded entirely in hardware using the ESP32-S3
+**PCNT** (Pulse Counter) peripheral:
 
 ```text
-Encoder ISR
+Encoder pulses (S1/S2)
     ↓
-Queue
+PCNT hardware counter
     ↓
-Decoder
+processEncoder() (polled in main loop)
     ↓
 Safe Lock Logic
 ```
 
-### Encoder Decoding
+A glitch filter suppresses contact bounce, and the hardware counter tracks
+position without any interrupts or CPU involvement.
 
-The rotary encoder is decoded outside the ISR using:
+### X1 Decoding Mode
 
-- State transitions
-- Direction detection
-- Full detent validation
+This encoder produces a single pulse on S1 per mechanical detent, so the
+PCNT channel is configured for **X1 decoding**:
 
-This approach:
+- Count only the rising edge of S1 (`HOLD` on the falling edge), so the two
+  edges of one pulse do not cancel out to zero
+- The S2 level selects the direction: high keeps the sign, low inverts it
 
-- Avoids missing steps
-- Minimizes ISR execution time
-- Improves system responsiveness
+`ENCODER_COUNTS_PER_DETENT` maps raw counts to digit steps (1 for this
+encoder). The main loop reads the counter, derives whole detents from the
+delta, and keeps the sub-detent remainder for the next iteration.
 
-### FreeRTOS Queue
+### Polling
 
-Encoder state changes are transferred using:
+The counter is read in the main loop with:
 
 ```cpp
-xQueueSendFromISR()
+pcnt_unit_get_count()
 ```
 
-and processed in the main application loop.
+No ISR or FreeRTOS queue is involved in encoder handling.
 
 ## Console Output Example
 
@@ -174,11 +172,9 @@ Attempts exhausted. ALARM!
 This project demonstrates:
 
 - Rotary encoder handling
-- GPIO interrupts
-- FreeRTOS queues
+- Hardware pulse counting with the PCNT peripheral
+- Quadrature/X1 decoding and glitch filtering
 - PWM generation with LEDC
 - Servo motor control
 - Buzzer sound generation
-- State machine design
 - Embedded application architecture
-- Safe communication between ISR and tasks
