@@ -2,9 +2,9 @@
 #include <stdio.h>
 
 #include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
 #include "freertos/task.h"
 
+#include "driver/pulse_cnt.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "esp_log.h"
@@ -38,6 +38,10 @@ constexpr uint32_t BUZZER_DUTY = 512;
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 50;
 constexpr TickType_t MAIN_DELAY_TICKS = 1;
 
+// This encoder yields 1 PCNT count per mechanical detent (measured).
+// Tune this if one detent != one digit step.
+constexpr int ENCODER_COUNTS_PER_DETENT = 1;
+
 constexpr uint8_t PIN_CODE[] = {1, 2, 3, 4};
 constexpr uint8_t PIN_LENGTH = sizeof(PIN_CODE) / sizeof(PIN_CODE[0]);
 
@@ -46,10 +50,8 @@ constexpr uint8_t MAX_ATTEMPTS = 3;
 
 static const char* TAG = "EncoderSafeLock";
 
-QueueHandle_t encoderRawQueue = nullptr;
-
-uint8_t decoderLastState = 0b11;
-int8_t decoderAccumulator = 0;
+pcnt_unit_handle_t pcnt_unit = NULL;
+pcnt_channel_handle_t pcnt_channel_0 = NULL;
 
 uint8_t enteredCode[MAX_CODE_LENGTH] = {};
 uint8_t enteredLength = 0;
@@ -64,76 +66,79 @@ bool unlocked = false;
 bool lastButtonReading = true;
 bool stableButtonState = true;
 uint32_t lastButtonChangeTime = 0;
+int last_position = 0;
 
 uint32_t millis()
 {
     return xTaskGetTickCount() * portTICK_PERIOD_MS;
 }
 
-uint8_t IRAM_ATTR readEncoderState()
-{
-    const uint8_t s1 = gpio_get_level(ENCODER_S1_PIN);
-    const uint8_t s2 = gpio_get_level(ENCODER_S2_PIN);
+void setup_encoder_pcnt() {
+    pcnt_unit_config_t unit_config = {};
+    unit_config.high_limit = 10000;
+    unit_config.low_limit = -10000;
+    ESP_ERROR_CHECK(pcnt_new_unit(&unit_config, &pcnt_unit));
 
-    return (s1 << 1) | s2;
+    // X1 decoding: one pulse on S1 per detent, direction from the S2 level.
+    pcnt_chan_config_t chan_config_0 = {
+        .edge_gpio_num = ENCODER_S1_PIN,
+        .level_gpio_num = ENCODER_S2_PIN,
+        .flags = {},
+    };
+    ESP_ERROR_CHECK(pcnt_new_channel(pcnt_unit, &chan_config_0, &pcnt_channel_0));
+
+    // Count only the rising edge of S1 (HOLD on the falling edge) so the two
+    // edges of one pulse do not cancel out to zero.
+    ESP_ERROR_CHECK(pcnt_channel_set_edge_action(pcnt_channel_0,
+        PCNT_CHANNEL_EDGE_ACTION_INCREASE,   // rising edge
+        PCNT_CHANNEL_EDGE_ACTION_HOLD        // falling edge: ignore
+    ));
+
+    // S2 level decides the sign: high -> keep (+), low -> invert (-).
+    ESP_ERROR_CHECK(pcnt_channel_set_level_action(pcnt_channel_0,
+        PCNT_CHANNEL_LEVEL_ACTION_KEEP,
+        PCNT_CHANNEL_LEVEL_ACTION_INVERSE
+    ));
+
+    // PCNT does not enable internal pull-ups; keep the old GPIO_PULLUP behaviour.
+    gpio_set_pull_mode(ENCODER_S1_PIN, GPIO_PULLUP_ONLY);
+    gpio_set_pull_mode(ENCODER_S2_PIN, GPIO_PULLUP_ONLY);
+
+    pcnt_glitch_filter_config_t filter_config = {
+        .max_glitch_ns = 1000,
+    };
+    ESP_ERROR_CHECK(pcnt_unit_set_glitch_filter(pcnt_unit, &filter_config));
+    ESP_ERROR_CHECK(pcnt_unit_enable(pcnt_unit));
+    ESP_ERROR_CHECK(pcnt_unit_clear_count(pcnt_unit));
+    ESP_ERROR_CHECK(pcnt_unit_start(pcnt_unit));
+    ESP_LOGI("ENCODER", "PCNT X1 Mode Initialized");
 }
 
-void IRAM_ATTR encoderIsrHandler(void* arg)
+// Forward declaration — defined further below.
+void handleEncoderStep(int8_t direction);
+
+void processEncoder()
 {
-    const uint8_t state = readEncoderState();
+    int position = 0;
+    ESP_ERROR_CHECK(pcnt_unit_get_count(pcnt_unit, &position));
 
-    BaseType_t higherPriorityTaskWoken = pdFALSE;
-    xQueueSendFromISR(encoderRawQueue, &state, &higherPriorityTaskWoken);
+    const int delta = position - last_position;
+    const int detents = delta / ENCODER_COUNTS_PER_DETENT;
 
-    if (higherPriorityTaskWoken == pdTRUE) {
-        portYIELD_FROM_ISR();
-    }
-}
-
-int8_t decodeEncoderState(uint8_t currentState)
-{
-    static constexpr uint8_t STABLE_STATE = 0b11;
-
-    if (currentState == decoderLastState) {
-        return 0;
+    if (detents == 0) {
+        // Less than a full detent so far — keep the remainder in last_position.
+        return;
     }
 
-    if (decoderLastState == 0b11 && currentState == 0b10) {
-        decoderAccumulator += 1;
-    } else if (decoderLastState == 0b10 && currentState == 0b00) {
-        decoderAccumulator += 1;
-    } else if (decoderLastState == 0b00 && currentState == 0b01) {
-        decoderAccumulator += 1;
-    } else if (decoderLastState == 0b01 && currentState == 0b11) {
-        decoderAccumulator += 1;
-    } else if (decoderLastState == 0b11 && currentState == 0b01) {
-        decoderAccumulator -= 1;
-    } else if (decoderLastState == 0b01 && currentState == 0b00) {
-        decoderAccumulator -= 1;
-    } else if (decoderLastState == 0b00 && currentState == 0b10) {
-        decoderAccumulator -= 1;
-    } else if (decoderLastState == 0b10 && currentState == 0b11) {
-        decoderAccumulator -= 1;
-    } else {
-        decoderAccumulator = 0;
+    // Consume whole detents, leave the sub-detent remainder for next time.
+    last_position += detents * ENCODER_COUNTS_PER_DETENT;
+
+    const int8_t direction = (detents > 0) ? 1 : -1;
+    const int steps = (detents > 0) ? detents : -detents;
+
+    for (int i = 0; i < steps; i++) {
+        handleEncoderStep(direction);
     }
-
-    decoderLastState = currentState;
-
-    if (currentState != STABLE_STATE) {
-        return 0;
-    }
-
-    int8_t direction = 0;
-
-    if (decoderAccumulator >= 4) {
-        direction = 1;
-    } else if (decoderAccumulator <= -4) {
-        direction = -1;
-    }
-
-    decoderAccumulator = 0;
-    return direction;
 }
 
 uint32_t servoAngleToDuty(uint8_t angle)
@@ -342,42 +347,16 @@ void handleButton()
     }
 }
 
-void processEncoderQueue()
-{
-    uint8_t rawState = 0;
-
-    while (xQueueReceive(encoderRawQueue, &rawState, 0) == pdTRUE) {
-        const int8_t direction = decodeEncoderState(rawState);
-
-        if (direction != 0) {
-            handleEncoderStep(direction);
-        }
-    }
-}
-
-void initGpio()
+void initButton()
 {
     gpio_config_t inputConfig = {};
-    inputConfig.pin_bit_mask =
-        (1ULL << ENCODER_S1_PIN) |
-        (1ULL << ENCODER_S2_PIN) |
-        (1ULL << ENCODER_KEY_PIN);
+    inputConfig.pin_bit_mask = (1ULL << ENCODER_KEY_PIN);
     inputConfig.mode = GPIO_MODE_INPUT;
     inputConfig.pull_up_en = GPIO_PULLUP_ENABLE;
     inputConfig.pull_down_en = GPIO_PULLDOWN_DISABLE;
     inputConfig.intr_type = GPIO_INTR_DISABLE;
 
     gpio_config(&inputConfig);
-
-    decoderLastState = readEncoderState();
-
-    gpio_set_intr_type(ENCODER_S1_PIN, GPIO_INTR_ANYEDGE);
-    gpio_set_intr_type(ENCODER_S2_PIN, GPIO_INTR_ANYEDGE);
-
-    gpio_install_isr_service(0);
-
-    gpio_isr_handler_add(ENCODER_S1_PIN, encoderIsrHandler, nullptr);
-    gpio_isr_handler_add(ENCODER_S2_PIN, encoderIsrHandler, nullptr);
 }
 
 void initServo()
@@ -436,14 +415,8 @@ void initBuzzer()
 
 extern "C" void app_main()
 {
-    encoderRawQueue = xQueueCreate(32, sizeof(uint8_t));
-
-    if (encoderRawQueue == nullptr) {
-        ESP_LOGE(TAG, "Failed to create encoder queue");
-        return;
-    }
-
-    initGpio();
+    initButton();
+    setup_encoder_pcnt();
     initServo();
     initBuzzer();
 
@@ -455,7 +428,7 @@ extern "C" void app_main()
     fflush(stdout);
 
     while (true) {
-        processEncoderQueue();
+        processEncoder();
         handleButton();
 
         vTaskDelay(MAIN_DELAY_TICKS);
